@@ -1,0 +1,6 @@
+model,folder,trajectories,leaderboard_resolved_percent,mean_total,median_total,p90_total,max_total,mean_assistant,mean_tool,mean_total_resolved,mean_total_unresolved
+Claude 4.5 Opus (high reasoning),20260217_mini-v2.0.0_claude-4-5-opus-high,500,76.8,73.41,64.0,125.0,223,32.89,37.51,66.47,96.4
+Gemini 3 Flash (high reasoning),20260217_mini-v2.0.0_gemini-3-flash-high,500,75.8,114.24,110.0,166.2,320,56.11,55.12,111.32,123.37
+MiniMax M2.5 (high reasoning),20260217_mini-v2.0.0_minimax-2-5-high,500,75.8,122.89,106.0,212.0,503,60.44,59.44,110.46,161.85
+Claude Opus 4.6,20260217_mini-v2.0.0_claude-4-6-opus,500,75.6,61.84,50.0,117.1,289,28.93,29.91,55.42,81.76
+GPT-5-2 Codex,20260219_mini-v2.0.0_gpt-5-2-codex,500,72.8,73.88,66.0,122.0,252,35.04,35.84,67.72,90.38
