@@ -2,6 +2,25 @@
 
 Small command-line tool for counting message roles in mini-SWE-agent trajectory JSON files.
 
+## Submission Contents
+
+- **Task #1:** `trajectory_metrics.py`, with tests in `tests/test_trajectory_metrics.py` and real sample trajectories in `data/samples/`.
+- **Task #2:** full-processing script in `scripts/process_top_five.py`, generated results in `data/task2/`, and report in `docs/task2_report.md`.
+- **Task #3:** paper summary in `docs/task3_summary.md`.
+
+## Repository Layout
+
+```text
+data/samples/   Committed real SWE-bench trajectories used by tests.
+data/task2/     Committed CSV outputs generated for Task #2.
+data/raw/       Ignored scratch/download cache; not required for reproduction.
+docs/           Written reports for Task #2 and Task #3.
+scripts/        Batch-processing helper for Task #2.
+tests/          Unit and integration tests for the CLI.
+```
+
+The full raw trajectories for Task #2 are not committed. They are streamed from SWE-bench's public S3 bucket by `scripts/process_top_five.py`.
+
 ## Usage
 
 Run it with one or more `.traj.json` files:
