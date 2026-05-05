@@ -148,6 +148,122 @@ class TrajectoryMetricsTest(unittest.TestCase):
         self.assertEqual(rows[0]["assistant"], "1")
         self.assertEqual(rows[0]["tool"], "1")
         self.assertEqual(rows[0]["total"], "2")
+        self.assertIn("tool_call_count", rows[0])
+
+    def test_quality_metrics_capture_rollout_diagnostics(self) -> None:
+        trajectory = {
+            "info": {"submission": "diff --git a/pkg.py b/pkg.py\n--- a/pkg.py\n+++ b/pkg.py\n"},
+            "messages": [
+                {"role": "system", "content": "instructions"},
+                {"role": "user", "content": "task"},
+                {
+                    "role": "assistant",
+                    "content": "edit",
+                    "tool_calls": [
+                        {"function": {"name": "bash", "arguments": json.dumps({"command": "sed -i 's/a/b/' pkg.py"})}}
+                    ],
+                },
+                {"role": "tool", "content": "<returncode>0</returncode>\n<output>ok</output>"},
+                {
+                    "role": "assistant",
+                    "content": "test",
+                    "tool_calls": [
+                        {"function": {"name": "bash", "arguments": json.dumps({"command": "python -m unittest"})}}
+                    ],
+                },
+                {"role": "tool", "content": "<returncode>1</returncode>\n<output>FAILED</output>"},
+                {
+                    "role": "assistant",
+                    "content": "rerun",
+                    "tool_calls": [
+                        {"function": {"name": "bash", "arguments": json.dumps({"command": "python -m unittest"})}}
+                    ],
+                },
+            ],
+        }
+
+        messages = trajectory_metrics.extract_messages(trajectory)
+        counts = trajectory_metrics.count_messages(messages)
+        quality = trajectory_metrics.quality_metrics(messages, trajectory, counts)
+
+        self.assertEqual(quality["trajectory_length"], 7)
+        self.assertEqual(quality["tool_call_count"], 3)
+        self.assertEqual(quality["edit_action_count"], 1)
+        self.assertEqual(quality["test_action_count"], 2)
+        self.assertEqual(quality["error_observation_count"], 1)
+        self.assertEqual(quality["assistant_to_tool_ratio"], 1.5)
+        self.assertEqual(quality["repeated_action_count"], 1)
+        self.assertEqual(quality["repeated_action_ratio"], 0.3333)
+        self.assertTrue(quality["final_patch_exists"])
+
+    def test_quality_metrics_extract_responses_api_actions(self) -> None:
+        messages = [
+            {
+                "object": "response",
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "I'll run tests."}]},
+                    {"type": "function_call", "arguments": json.dumps({"command": "pytest tests/test_sample.py"})},
+                ],
+            },
+            {"type": "function_call_output", "output": "<returncode>0</returncode>\n<output>passed</output>"},
+        ]
+
+        quality = trajectory_metrics.quality_metrics(messages)
+
+        self.assertEqual(quality["tool_call_count"], 1)
+        self.assertEqual(quality["test_action_count"], 1)
+        self.assertEqual(quality["error_observation_count"], 0)
+
+    def test_cli_can_export_sft_jsonl(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            trajectory_path = Path(temp_dir) / "sample.traj.json"
+            sft_path = Path(temp_dir) / "sft.jsonl"
+            trajectory_path.write_text(
+                json.dumps(
+                    {
+                        "messages": [
+                            {"role": "system", "content": "instructions"},
+                            {"role": "user", "content": "task"},
+                            {
+                                "role": "assistant",
+                                "content": "inspect",
+                                "tool_calls": [
+                                    {
+                                        "function": {
+                                            "name": "bash",
+                                            "arguments": json.dumps({"command": "ls -la"}),
+                                        }
+                                    }
+                                ],
+                            },
+                            {"role": "tool", "content": "<returncode>0</returncode>\n<output>files</output>"},
+                            {"role": "exit", "content": "diff --git a/pkg.py b/pkg.py"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    "trajectory_metrics.py",
+                    "--format",
+                    "json",
+                    "--sft-output",
+                    str(sft_path),
+                    str(trajectory_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            rows = [json.loads(line) for line in sft_path.read_text(encoding="utf-8").splitlines()]
+
+        self.assertEqual(rows[0]["source"], str(trajectory_path))
+        self.assertEqual([message["role"] for message in rows[0]["messages"]], ["system", "user", "assistant", "tool"])
+        self.assertEqual(rows[0]["messages"][2]["tool_calls"][0]["arguments"]["command"], "ls -la")
 
     def test_real_swebench_samples(self) -> None:
         expected_counts = {

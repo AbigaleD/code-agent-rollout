@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -13,6 +14,30 @@ from typing import Any, Iterable, TextIO
 
 
 COUNTED_ROLES = ("system", "user", "assistant", "tool")
+QUALITY_FIELDS = (
+    "trajectory_length",
+    "tool_call_count",
+    "edit_action_count",
+    "test_action_count",
+    "error_observation_count",
+    "max_context_chars",
+    "total_content_chars",
+    "assistant_to_tool_ratio",
+    "repeated_action_count",
+    "repeated_action_ratio",
+    "final_patch_exists",
+)
+EDIT_ACTION_RE = re.compile(
+    r"\b(apply_patch|git apply|patch|sed\s+-i|perl\s+-pi|write_text|cat\s+>|tee\s+|mv\s+|cp\s+|rm\s+|touch\s+)\b"
+    r"|>\s*[\w./-]+",
+    re.IGNORECASE,
+)
+TEST_ACTION_RE = re.compile(
+    r"\b(pytest|unittest|tox|runtests|npm\s+test|yarn\s+test|pnpm\s+test|mvn\s+test|go\s+test|cargo\s+test)\b",
+    re.IGNORECASE,
+)
+ERROR_OBSERVATION_RE = re.compile(r"\b(traceback|exception|error|failed|failure)\b", re.IGNORECASE)
+RETURNCODE_RE = re.compile(r"<returncode>(-?\d+)</returncode>")
 
 
 class TrajectoryError(ValueError):
@@ -77,6 +102,47 @@ def count_messages(messages: Iterable[dict[str, Any]]) -> Counter[str]:
     return counts
 
 
+def quality_metrics(
+    messages: Iterable[dict[str, Any]],
+    data: dict[str, Any] | None = None,
+    counts: Counter[str] | None = None,
+) -> dict[str, Any]:
+    """Compute rollout-quality metrics beyond raw message counts."""
+    message_list = list(messages)
+    counts = counts or count_messages(message_list)
+    actions: list[str] = []
+    error_observation_count = 0
+    max_context_chars = 0
+    total_content_chars = 0
+
+    for message in message_list:
+        text = message_text(message)
+        total_content_chars += len(text)
+        max_context_chars = max(max_context_chars, total_content_chars)
+        actions.extend(assistant_actions(message))
+
+        if infer_role(message) == "tool" and is_error_observation(tool_output(message)):
+            error_observation_count += 1
+
+    normalized_actions = [normalize_action(action) for action in actions if normalize_action(action)]
+    repeated_action_count = len(normalized_actions) - len(set(normalized_actions))
+    tool_count = counts["tool"]
+
+    return {
+        "trajectory_length": counts["total"],
+        "tool_call_count": len(actions),
+        "edit_action_count": sum(1 for action in actions if is_edit_action(action)),
+        "test_action_count": sum(1 for action in actions if is_test_action(action)),
+        "error_observation_count": error_observation_count,
+        "max_context_chars": max_context_chars,
+        "total_content_chars": total_content_chars,
+        "assistant_to_tool_ratio": round(counts["assistant"] / tool_count, 4) if tool_count else 0.0,
+        "repeated_action_count": repeated_action_count,
+        "repeated_action_ratio": round(repeated_action_count / len(normalized_actions), 4) if normalized_actions else 0.0,
+        "final_patch_exists": final_patch_exists(data, message_list),
+    }
+
+
 def infer_role(message: dict[str, Any]) -> str:
     """Infer the role for chat-format and Responses API trajectory entries."""
     if "role" in message:
@@ -90,6 +156,167 @@ def infer_role(message: dict[str, Any]) -> str:
         return "assistant"
 
     return "unknown"
+
+
+def message_text(message: dict[str, Any]) -> str:
+    """Return a text proxy for context-size estimates and keyword metrics."""
+    parts: list[str] = []
+    for key in ("content", "output", "reasoning_content"):
+        if key in message:
+            parts.append(content_to_text(message[key]))
+
+    if message.get("object") == "response":
+        parts.extend(response_output_text(message.get("output")))
+
+    if message.get("tool_calls"):
+        parts.append(value_to_text(message["tool_calls"]))
+    if message.get("function_call"):
+        parts.append(value_to_text(message["function_call"]))
+
+    return "\n".join(part for part in parts if part)
+
+
+def response_output_text(output: Any) -> list[str]:
+    if not isinstance(output, list):
+        return [value_to_text(output)] if output is not None else []
+
+    parts: list[str] = []
+    for item in output:
+        if not isinstance(item, dict):
+            parts.append(value_to_text(item))
+            continue
+        if item.get("type") == "message":
+            parts.append(content_to_text(item.get("content", "")))
+        elif item.get("type") == "function_call":
+            parts.append(value_to_text(item.get("arguments", "")))
+        elif item.get("summary"):
+            parts.append(value_to_text(item.get("summary")))
+    return parts
+
+
+def value_to_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def content_to_text(value: Any) -> str:
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                if "text" in item:
+                    parts.append(value_to_text(item["text"]))
+                elif "content" in item:
+                    parts.append(content_to_text(item["content"]))
+                else:
+                    parts.append(value_to_text(item))
+            else:
+                parts.append(value_to_text(item))
+        return "\n".join(part for part in parts if part)
+
+    if isinstance(value, dict):
+        if "text" in value:
+            return value_to_text(value["text"])
+        if "content" in value:
+            return content_to_text(value["content"])
+
+    return value_to_text(value)
+
+
+def assistant_actions(message: dict[str, Any]) -> list[str]:
+    if infer_role(message) != "assistant":
+        return []
+
+    actions: list[str] = []
+    for call in message.get("tool_calls") or []:
+        command = command_from_tool_call(call)
+        if command:
+            actions.append(command)
+
+    if message.get("function_call"):
+        command = command_from_tool_call(message["function_call"])
+        if command:
+            actions.append(command)
+
+    if message.get("object") == "response" and isinstance(message.get("output"), list):
+        for item in message["output"]:
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                command = command_from_arguments(item.get("arguments"))
+                if command:
+                    actions.append(command)
+
+    return actions
+
+
+def command_from_tool_call(call: Any) -> str:
+    if not isinstance(call, dict):
+        return ""
+    function = call.get("function") if isinstance(call.get("function"), dict) else call
+    command = command_from_arguments(function.get("arguments"))
+    if command:
+        return command
+    return value_to_text(call)
+
+
+def command_from_arguments(arguments: Any) -> str:
+    if isinstance(arguments, dict):
+        value = arguments.get("command") or arguments.get("cmd")
+        return value_to_text(value) if value else value_to_text(arguments)
+
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except json.JSONDecodeError:
+            return arguments
+        return command_from_arguments(parsed)
+
+    return value_to_text(arguments)
+
+
+def tool_output(message: dict[str, Any]) -> str:
+    if "content" in message:
+        return value_to_text(message["content"])
+    if "output" in message:
+        return value_to_text(message["output"])
+    return ""
+
+
+def is_error_observation(output: str) -> bool:
+    match = RETURNCODE_RE.search(output)
+    if match and int(match.group(1)) != 0:
+        return True
+    return bool(ERROR_OBSERVATION_RE.search(output))
+
+
+def is_edit_action(action: str) -> bool:
+    return bool(EDIT_ACTION_RE.search(action))
+
+
+def is_test_action(action: str) -> bool:
+    return bool(TEST_ACTION_RE.search(action))
+
+
+def normalize_action(action: str) -> str:
+    return re.sub(r"\s+", " ", action.strip().lower())
+
+
+def final_patch_exists(data: dict[str, Any] | None, messages: Iterable[dict[str, Any]]) -> bool:
+    if isinstance(data, dict):
+        submission = data.get("info", {}).get("submission") if isinstance(data.get("info"), dict) else None
+        if contains_patch(value_to_text(submission)):
+            return True
+
+    for message in messages:
+        if infer_role(message) == "exit" and contains_patch(message_text(message)):
+            return True
+    return False
+
+
+def contains_patch(text: str) -> bool:
+    return "diff --git " in text or ("\n--- a/" in text and "\n+++ b/" in text)
 
 
 def other_role_counts(counts: Counter[str]) -> dict[str, int]:
@@ -123,7 +350,14 @@ def process_source(source: str) -> Counter[str]:
     return count_messages(extract_messages(load_json(source)))
 
 
-def make_result(source: str, counts: Counter[str]) -> dict[str, Any]:
+def process_source_result(source: str) -> dict[str, Any]:
+    data = load_json(source)
+    messages = extract_messages(data)
+    counts = count_messages(messages)
+    return make_result(source, counts, quality_metrics(messages, data if isinstance(data, dict) else None, counts))
+
+
+def make_result(source: str, counts: Counter[str], quality: dict[str, Any] | None = None) -> dict[str, Any]:
     other_counts = other_role_counts(counts)
     return {
         "source": source,
@@ -136,6 +370,7 @@ def make_result(source: str, counts: Counter[str]) -> dict[str, Any]:
             "total": counts["total"],
         },
         "other_roles": dict(sorted(other_counts.items())),
+        "quality": quality or {},
     }
 
 
@@ -145,13 +380,52 @@ def write_json(results: list[dict[str, Any]], stdout: TextIO) -> None:
 
 
 def write_csv(results: list[dict[str, Any]], stdout: TextIO) -> None:
-    fieldnames = ("source", "system", "user", "assistant", "tool", "other", "total", "other_roles")
+    fieldnames = ("source", "system", "user", "assistant", "tool", "other", "total", "other_roles", *QUALITY_FIELDS)
     writer = csv.DictWriter(stdout, fieldnames=fieldnames)
     writer.writeheader()
     for result in results:
         row = {"source": result["source"], **result["counts"]}
         row["other_roles"] = json.dumps(result["other_roles"], sort_keys=True)
+        row.update(result["quality"])
         writer.writerow(row)
+
+
+def sft_record(source: str, data: Any) -> dict[str, Any]:
+    return {"source": source, "messages": normalize_sft_messages(extract_messages(data))}
+
+
+def normalize_sft_messages(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for message in messages:
+        role = infer_role(message)
+        if role not in COUNTED_ROLES:
+            continue
+
+        item: dict[str, Any] = {"role": role, "content": sft_content(message)}
+        actions = assistant_actions(message)
+        if role == "assistant" and actions:
+            item["tool_calls"] = [{"name": "bash", "arguments": {"command": action}} for action in actions]
+        normalized.append(item)
+    return normalized
+
+
+def sft_content(message: dict[str, Any]) -> str:
+    if infer_role(message) == "tool":
+        return tool_output(message)
+    if message.get("object") == "response":
+        message_parts = []
+        for item in message.get("output") or []:
+            if isinstance(item, dict) and item.get("type") == "message":
+                message_parts.append(content_to_text(item.get("content", "")))
+        return "\n".join(part for part in message_parts if part)
+    return content_to_text(message.get("content", ""))
+
+
+def write_sft_jsonl(records: list[dict[str, Any]], path: str) -> None:
+    with Path(path).open("w", encoding="utf-8") as handle:
+        for record in records:
+            json.dump(record, handle, ensure_ascii=False)
+            handle.write("\n")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -176,29 +450,43 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Hide non-system/user/assistant/tool role details in text output.",
     )
+    parser.add_argument(
+        "--sft-output",
+        help="Write normalized system/user/assistant/tool messages as JSONL for SFT data construction.",
+        metavar="PATH",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
     args = build_parser().parse_args(argv)
     exit_code = 0
-    processed: list[tuple[str, Counter[str]]] = []
+    processed: list[tuple[str, Counter[str], dict[str, Any]]] = []
+    sft_records: list[dict[str, Any]] = []
 
     for source in args.trajectories:
         try:
-            processed.append((source, process_source(source)))
+            data = load_json(source)
+            messages = extract_messages(data)
+            counts = count_messages(messages)
+            processed.append((source, counts, quality_metrics(messages, data if isinstance(data, dict) else None, counts)))
+            if args.sft_output:
+                sft_records.append(sft_record(source, data))
         except TrajectoryError as exc:
             print(f"error: {exc}", file=stderr)
             exit_code = 1
 
-    results = [make_result(source, counts) for source, counts in processed]
+    if args.sft_output and sft_records:
+        write_sft_jsonl(sft_records, args.sft_output)
+
+    results = [make_result(source, counts, quality) for source, counts, quality in processed]
     if args.format == "json":
         write_json(results, stdout)
     elif args.format == "csv":
         write_csv(results, stdout)
     else:
         multiple_sources = len(processed) > 1
-        for index, (source, counts) in enumerate(processed):
+        for index, (source, counts, _quality) in enumerate(processed):
             if index:
                 print(file=stdout)
             if multiple_sources:

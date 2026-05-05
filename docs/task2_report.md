@@ -15,3 +15,32 @@ The most obvious pattern is that similar leaderboard performance can come with v
 Unresolved tasks tend to have longer trajectories for every model. The difference is modest for Gemini 3 Flash, where resolved trajectories average 111.32 messages and unresolved ones average 123.37. It is much larger for MiniMax M2.5, where resolved trajectories average 110.46 messages but unresolved trajectories average 161.85. This suggests that long trajectories are often associated with difficult or unsuccessful runs, although the counts alone do not establish causality.
 
 The role structure is also consistent across the dataset. Every trajectory contains one system message, one user message, and one `exit` message containing the final submission. Assistant and tool messages dominate the variation. For most models, average assistant and tool counts are close: Gemini averages 56.11 assistant and 55.12 tool messages, MiniMax averages 60.44 and 59.44, Claude Opus 4.6 averages 28.93 and 29.91, and GPT-5-2 Codex averages 35.04 and 35.84. Claude 4.5 Opus high reasoning is less balanced, with 32.89 assistant and 37.51 tool messages on average, but still shows the same tool-heavy interaction pattern. GPT-5-2 Codex uses a different Responses API-style encoding, but after mapping response objects to assistant messages and function-call outputs to tool messages, it fits the same aggregate pattern.
+
+## Extension: Rollout Quality and Training Data Signals
+
+The processing script now shares the richer metric extractor used by the CLI, so the same pipeline can be used as a lightweight rollout-quality analysis pass before SFT/RL data construction. In addition to message roles, each trajectory row can include:
+
+```text
+tool_call_count
+edit_action_count
+test_action_count
+error_observation_count
+max_context_chars
+assistant_to_tool_ratio
+repeated_action_ratio
+final_patch_exists
+```
+
+These metrics are intentionally simple but training-oriented. `error_observation_count` and `repeated_action_ratio` are useful filters for noisy or looping rollouts. `edit_action_count`, `test_action_count`, and `final_patch_exists` identify traces that contain the core code-agent behavior expected in SWE-bench tasks. `max_context_chars` is a tokenizer-free proxy for context growth and can be used to flag unusually expensive samples before model-specific tokenization.
+
+`model_summary.csv` also supports resolved/unresolved comparisons for the new metrics, such as average tool calls, test actions, and error observations in successful versus failed trajectories. This makes the output more directly usable for diagnosing rollout quality and selecting candidate trajectories for SFT, process reward modeling, or RL data analysis.
+
+| Model | Mean tool calls | Mean edits | Mean tests | Mean errors | Final patch rate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Claude 4.5 Opus (high reasoning) | 38.50 | 9.24 | 3.97 | 7.59 | 98.4% |
+| Gemini 3 Flash (high reasoning) | 56.11 | 14.83 | 3.51 | 11.94 | 99.2% |
+| MiniMax M2.5 (high reasoning) | 60.44 | 9.96 | 6.82 | 12.25 | 98.6% |
+| Claude Opus 4.6 | 30.90 | 6.21 | 3.35 | 6.32 | 98.4% |
+| GPT-5-2 Codex | 36.84 | 6.98 | 0.80 | 6.86 | 100.0% |
+
+The success/failure split shows the expected pattern: unresolved trajectories use more tool calls and accumulate more error observations. For example, MiniMax M2.5 averages 54.22 tool calls and 10.20 error observations on resolved runs, versus 79.91 tool calls and 18.68 error observations on unresolved runs. Claude 4.5 Opus shows a similar gap, with 34.74 versus 50.93 tool calls and 6.90 versus 9.88 error observations. This makes the new metrics more useful than raw message counts for filtering noisy rollouts before SFT or process reward modeling.

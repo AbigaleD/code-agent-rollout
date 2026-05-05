@@ -12,6 +12,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
@@ -20,7 +21,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from trajectory_metrics import count_messages, extract_messages, other_role_counts  # noqa: E402
+from trajectory_metrics import (  # noqa: E402
+    QUALITY_FIELDS,
+    count_messages,
+    extract_messages,
+    other_role_counts,
+    quality_metrics,
+)
 
 
 BUCKET = "swe-bench-submissions"
@@ -119,9 +126,11 @@ def leaderboard_entries() -> dict[str, dict[str, Any]]:
     return {entry["folder"]: entry for entry in bash_only["results"]}
 
 
-def count_trajectory(key: str) -> Counter[str]:
+def analyze_trajectory(key: str) -> tuple[Counter[str], dict[str, Any]]:
     data = fetch_json(f"{S3_BASE_URL}/{key}")
-    return count_messages(extract_messages(data))
+    messages = extract_messages(data)
+    counts = count_messages(messages)
+    return counts, quality_metrics(messages, data if isinstance(data, dict) else None, counts)
 
 
 def write_trajectory_metrics(rows: list[dict[str, Any]], path: Path) -> None:
@@ -137,6 +146,7 @@ def write_trajectory_metrics(rows: list[dict[str, Any]], path: Path) -> None:
         "other",
         "total",
         "other_roles",
+        *QUALITY_FIELDS,
         "source_url",
     )
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -158,6 +168,11 @@ def percentile(values: list[int], percent: float) -> float:
 
 def mean_for(rows: Iterable[dict[str, Any]], key: str) -> float:
     values = [int(row[key]) for row in rows]
+    return statistics.mean(values) if values else 0.0
+
+
+def mean_float_for(rows: Iterable[dict[str, Any]], key: str) -> float:
+    values = [float(row[key]) for row in rows]
     return statistics.mean(values) if values else 0.0
 
 
@@ -189,6 +204,18 @@ def summarize(rows: list[dict[str, Any]], leaderboard_by_folder: dict[str, dict[
                 "mean_tool": round(mean_for(model_rows, "tool"), 2),
                 "mean_total_resolved": round(mean_for(resolved_rows, "total"), 2),
                 "mean_total_unresolved": round(mean_for(unresolved_rows, "total"), 2),
+                "mean_tool_call_count": round(mean_for(model_rows, "tool_call_count"), 2),
+                "mean_edit_action_count": round(mean_for(model_rows, "edit_action_count"), 2),
+                "mean_test_action_count": round(mean_for(model_rows, "test_action_count"), 2),
+                "mean_error_observation_count": round(mean_for(model_rows, "error_observation_count"), 2),
+                "mean_repeated_action_ratio": round(mean_float_for(model_rows, "repeated_action_ratio"), 4),
+                "final_patch_rate": round(mean_float_for(model_rows, "final_patch_exists"), 4),
+                "mean_tool_calls_resolved": round(mean_for(resolved_rows, "tool_call_count"), 2),
+                "mean_tool_calls_unresolved": round(mean_for(unresolved_rows, "tool_call_count"), 2),
+                "mean_tests_resolved": round(mean_for(resolved_rows, "test_action_count"), 2),
+                "mean_tests_unresolved": round(mean_for(unresolved_rows, "test_action_count"), 2),
+                "mean_errors_resolved": round(mean_for(resolved_rows, "error_observation_count"), 2),
+                "mean_errors_unresolved": round(mean_for(unresolved_rows, "error_observation_count"), 2),
             }
         )
 
@@ -209,6 +236,18 @@ def write_summary(rows: list[dict[str, Any]], path: Path) -> None:
         "mean_tool",
         "mean_total_resolved",
         "mean_total_unresolved",
+        "mean_tool_call_count",
+        "mean_edit_action_count",
+        "mean_test_action_count",
+        "mean_error_observation_count",
+        "mean_repeated_action_ratio",
+        "final_patch_rate",
+        "mean_tool_calls_resolved",
+        "mean_tool_calls_unresolved",
+        "mean_tests_resolved",
+        "mean_tests_unresolved",
+        "mean_errors_resolved",
+        "mean_errors_unresolved",
     )
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -216,7 +255,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path) -> None:
         writer.writerows(rows)
 
 
-def process_all(limit: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def process_all(limit: int | None = None, workers: int = 8) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     leaderboard_by_folder = leaderboard_entries()
     rows: list[dict[str, Any]] = []
 
@@ -233,9 +272,9 @@ def process_all(limit: int | None = None) -> tuple[list[dict[str, Any]], list[di
         per_instance_details = entry.get("per_instance_details") or {}
         print(f"Processing {config['model']}: {len(keys)} trajectories", file=sys.stderr)
 
-        for index, key in enumerate(keys, start=1):
+        def process_key(key: str) -> dict[str, Any]:
             instance_id = instance_id_from_key(key)
-            counts = count_trajectory(key)
+            counts, quality = analyze_trajectory(key)
             extras = other_role_counts(counts)
             instance_details = per_instance_details.get(instance_id, {})
             row = {
@@ -252,9 +291,14 @@ def process_all(limit: int | None = None) -> tuple[list[dict[str, Any]], list[di
                 "other_roles": json.dumps(dict(sorted(extras.items())), sort_keys=True),
                 "source_url": f"{S3_BASE_URL}/{key}",
             }
-            rows.append(row)
-            if index % 100 == 0:
-                print(f"  {index}/{len(keys)}", file=sys.stderr)
+            row.update(quality)
+            return row
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for index, row in enumerate(executor.map(process_key, keys), start=1):
+                rows.append(row)
+                if index % 100 == 0:
+                    print(f"  {index}/{len(keys)}", file=sys.stderr)
 
     return rows, summarize(rows, leaderboard_by_folder)
 
@@ -263,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Process the Task #2 top-five mini-SWE-agent v2 trajectories.")
     parser.add_argument("--out-dir", default="data/task2", help="Directory for generated CSV files.")
     parser.add_argument("--limit", type=int, help="Process only the first N trajectories per model.")
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent trajectory downloads per model.")
     return parser
 
 
@@ -271,7 +316,7 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    trajectory_rows, summary_rows = process_all(limit=args.limit)
+    trajectory_rows, summary_rows = process_all(limit=args.limit, workers=args.workers)
     write_trajectory_metrics(trajectory_rows, out_dir / "trajectory_metrics.csv")
     write_summary(summary_rows, out_dir / "model_summary.csv")
 

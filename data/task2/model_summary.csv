@@ -1,6 +1,6 @@
-model,folder,trajectories,leaderboard_resolved_percent,mean_total,median_total,p90_total,max_total,mean_assistant,mean_tool,mean_total_resolved,mean_total_unresolved
-Claude 4.5 Opus (high reasoning),20260217_mini-v2.0.0_claude-4-5-opus-high,500,76.8,73.41,64.0,125.0,223,32.89,37.51,66.47,96.4
-Gemini 3 Flash (high reasoning),20260217_mini-v2.0.0_gemini-3-flash-high,500,75.8,114.24,110.0,166.2,320,56.11,55.12,111.32,123.37
-MiniMax M2.5 (high reasoning),20260217_mini-v2.0.0_minimax-2-5-high,500,75.8,122.89,106.0,212.0,503,60.44,59.44,110.46,161.85
-Claude Opus 4.6,20260217_mini-v2.0.0_claude-4-6-opus,500,75.6,61.84,50.0,117.1,289,28.93,29.91,55.42,81.76
-GPT-5-2 Codex,20260219_mini-v2.0.0_gpt-5-2-codex,500,72.8,73.88,66.0,122.0,252,35.04,35.84,67.72,90.38
+model,folder,trajectories,leaderboard_resolved_percent,mean_total,median_total,p90_total,max_total,mean_assistant,mean_tool,mean_total_resolved,mean_total_unresolved,mean_tool_call_count,mean_edit_action_count,mean_test_action_count,mean_error_observation_count,mean_repeated_action_ratio,final_patch_rate,mean_tool_calls_resolved,mean_tool_calls_unresolved,mean_tests_resolved,mean_tests_unresolved,mean_errors_resolved,mean_errors_unresolved
+Claude 4.5 Opus (high reasoning),20260217_mini-v2.0.0_claude-4-5-opus-high,500,76.8,73.41,64.0,125.0,223,32.89,37.51,66.47,96.4,38.5,9.24,3.97,7.59,0.0473,0.984,34.74,50.93,3.9,4.19,6.9,9.88
+Gemini 3 Flash (high reasoning),20260217_mini-v2.0.0_gemini-3-flash-high,500,75.8,114.24,110.0,166.2,320,56.11,55.12,111.32,123.37,56.11,14.83,3.51,11.94,0.0791,0.992,54.65,60.67,3.64,3.11,11.7,12.71
+MiniMax M2.5 (high reasoning),20260217_mini-v2.0.0_minimax-2-5-high,500,75.8,122.89,106.0,212.0,503,60.44,59.44,110.46,161.85,60.44,9.96,6.82,12.25,0.0838,0.986,54.22,79.91,6.35,8.31,10.2,18.68
+Claude Opus 4.6,20260217_mini-v2.0.0_claude-4-6-opus,500,75.6,61.84,50.0,117.1,289,28.93,29.91,55.42,81.76,30.9,6.21,3.35,6.32,0.0498,0.984,27.57,41.2,2.94,4.61,5.66,8.38
+GPT-5-2 Codex,20260219_mini-v2.0.0_gpt-5-2-codex,500,72.8,73.88,66.0,122.0,252,35.04,35.84,67.72,90.38,36.84,6.98,0.8,6.86,0.0334,1.0,33.75,45.09,0.79,0.83,6.27,8.43

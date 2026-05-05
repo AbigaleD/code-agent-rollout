@@ -1,6 +1,8 @@
 # SWE Trajectory Metrics
 
-Small command-line tool for counting message roles in mini-SWE-agent trajectory JSON files.
+Command-line tooling for analyzing mini-SWE-agent / SWE-bench rollout trajectories and preparing them for downstream evaluation or training-data workflows.
+
+The project started with role-count metrics, but now also extracts trajectory-quality signals such as tool-call density, edit/test action counts, error observations, repeated actions, context-size proxies, final patch presence, and normalized SFT JSONL records.
 
 ## Submission Contents
 
@@ -65,12 +67,46 @@ python trajectory_metrics.py --format csv data/samples/*.traj.json
 
 JSON and CSV output include `system`, `user`, `assistant`, `tool`, `other`, and `total` counts. They also include an `other_roles` breakdown so non-standard roles remain visible.
 
+Machine-readable output also includes rollout-quality metrics:
+
+```text
+trajectory_length
+tool_call_count
+edit_action_count
+test_action_count
+error_observation_count
+max_context_chars
+total_content_chars
+assistant_to_tool_ratio
+repeated_action_count
+repeated_action_ratio
+final_patch_exists
+```
+
+These fields are intended for trajectory filtering and diagnosis, for example identifying unusually long rollouts, high-error traces, trajectories with repeated commands, or samples that never produced a final patch.
+
+## SFT Data Export
+
+The CLI can export normalized system/user/assistant/tool messages as JSONL while still printing metrics:
+
+```bash
+python trajectory_metrics.py --format json --sft-output data/sft_messages.jsonl data/samples/*.traj.json
+```
+
+Each output line contains one trajectory:
+
+```json
+{"source": "data/samples/example.traj.json", "messages": [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}, {"role": "assistant", "content": "...", "tool_calls": [{"name": "bash", "arguments": {"command": "pytest"}}]}, {"role": "tool", "content": "..."}]}
+```
+
+The exporter preserves tool-use supervision by normalizing chat-style `tool_calls` and Responses API-style `function_call` entries into bash command records. Non-training roles such as `exit` are omitted from the SFT messages.
+
 ## Task #2 Processing
 
 The full top-five mini-SWE-agent v2 processing can be reproduced with:
 
 ```bash
-python scripts/process_top_five.py --out-dir data/task2
+python scripts/process_top_five.py --out-dir data/task2 --workers 16
 ```
 
 This streams all trajectories from SWE-bench's public S3 bucket, applies the same counting logic as `trajectory_metrics.py`, and writes:
@@ -79,6 +115,8 @@ This streams all trajectories from SWE-bench's public S3 bucket, applies the sam
 data/task2/trajectory_metrics.csv
 data/task2/model_summary.csv
 ```
+
+`trajectory_metrics.csv` contains both role counts and the quality metrics listed above. `model_summary.csv` adds aggregate rollout diagnostics and resolved/unresolved comparisons, including mean tool calls, edit actions, test actions, error observations, repeated-action ratio, final patch rate, and separate averages for resolved versus unresolved trajectories. Use `--limit N` for a small smoke test and `--workers N` to control concurrent trajectory downloads.
 
 The one-page report is in:
 
