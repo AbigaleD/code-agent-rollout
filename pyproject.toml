@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swe-trajectory-metrics"
+version = "0.2.0"
+description = "Analyze mini-SWE-agent and SWE-bench rollout trajectories for evaluation and training-data workflows."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "Abigale Dong"}]
+dependencies = []
+
+[project.scripts]
+swe-traj = "trajectory_metrics:main"
+
+[tool.setuptools]
+py-modules = ["trajectory_metrics"]

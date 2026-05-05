@@ -265,6 +265,110 @@ class TrajectoryMetricsTest(unittest.TestCase):
         self.assertEqual([message["role"] for message in rows[0]["messages"]], ["system", "user", "assistant", "tool"])
         self.assertEqual(rows[0]["messages"][2]["tool_calls"][0]["arguments"]["command"], "ls -la")
 
+    def test_filter_subcommand_selects_high_quality_trajectories(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            good_path = Path(temp_dir) / "good.traj.json"
+            bad_path = Path(temp_dir) / "bad.traj.json"
+            sft_path = Path(temp_dir) / "filtered_sft.jsonl"
+
+            good_path.write_text(
+                json.dumps(
+                    {
+                        "info": {"submission": "diff --git a/pkg.py b/pkg.py\n--- a/pkg.py\n+++ b/pkg.py\n"},
+                        "messages": [
+                            {"role": "system", "content": "instructions"},
+                            {"role": "user", "content": "task"},
+                            {
+                                "role": "assistant",
+                                "content": "edit",
+                                "tool_calls": [
+                                    {
+                                        "function": {
+                                            "name": "bash",
+                                            "arguments": json.dumps({"command": "apply_patch <<'PATCH'\nPATCH"}),
+                                        }
+                                    }
+                                ],
+                            },
+                            {"role": "tool", "content": "<returncode>0</returncode>\n<output>ok</output>"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_path.write_text(
+                json.dumps(
+                    {
+                        "messages": [
+                            {"role": "system", "content": "instructions"},
+                            {"role": "user", "content": "task"},
+                            {"role": "assistant", "content": "no edit"},
+                            {"role": "tool", "content": "<returncode>1</returncode>\n<output>Traceback</output>"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "trajectory_metrics.py",
+                    "filter",
+                    "--require-final-patch",
+                    "--min-edit-actions",
+                    "1",
+                    "--max-errors",
+                    "0",
+                    "--sft-output",
+                    str(sft_path),
+                    str(good_path),
+                    str(bad_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            sft_rows = [json.loads(line) for line in sft_path.read_text(encoding="utf-8").splitlines()]
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], str(good_path))
+        self.assertEqual(rows[0]["quality"]["edit_action_count"], 1)
+        self.assertIn("selected 1/2 trajectories", result.stderr)
+        self.assertEqual(len(sft_rows), 1)
+        self.assertEqual(sft_rows[0]["source"], str(good_path))
+
+    def test_pair_manifest_subcommand_builds_preference_pairs(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            metrics_path = Path(temp_dir) / "metrics.csv"
+            metrics_path.write_text(
+                "\n".join(
+                    [
+                        "instance_id,model,resolved,source_url,total,tool_call_count,edit_action_count,test_action_count,error_observation_count,repeated_action_ratio",
+                        "repo__issue-1,model-a,true,https://example/good,40,20,3,2,1,0.0",
+                        "repo__issue-1,model-b,false,https://example/bad,80,50,4,3,9,0.2",
+                        "repo__issue-2,model-a,true,https://example/only-good,30,12,2,1,0,0.0",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            result = subprocess.run(
+                [sys.executable, "trajectory_metrics.py", "pair-manifest", str(metrics_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        pairs = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["instance_id"], "repo__issue-1")
+        self.assertEqual(pairs[0]["chosen"]["source"], "https://example/good")
+        self.assertEqual(pairs[0]["rejected"]["source"], "https://example/bad")
+        self.assertIn("wrote 1 preference pairs", result.stderr)
+
     def test_real_swebench_samples(self) -> None:
         expected_counts = {
             "20260217_mini-v2.0.0_claude-4-5-opus-high__astropy__astropy-12907.traj.json": {

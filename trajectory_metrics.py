@@ -428,9 +428,210 @@ def write_sft_jsonl(records: list[dict[str, Any]], path: str) -> None:
             handle.write("\n")
 
 
+def flatten_result(result: dict[str, Any]) -> dict[str, Any]:
+    row = {"source": result["source"], **result["counts"], **result["quality"]}
+    row["other_roles"] = json.dumps(result["other_roles"], sort_keys=True)
+    return row
+
+
+def write_jsonl(records: Iterable[dict[str, Any]], output: str, stdout: TextIO) -> None:
+    if output == "-":
+        for record in records:
+            json.dump(record, stdout, ensure_ascii=False)
+            print(file=stdout)
+        return
+
+    with Path(output).open("w", encoding="utf-8") as handle:
+        for record in records:
+            json.dump(record, handle, ensure_ascii=False)
+            handle.write("\n")
+
+
+def write_filtered_csv(results: list[dict[str, Any]], output: str, stdout: TextIO) -> None:
+    fieldnames = ("source", "system", "user", "assistant", "tool", "other", "total", "other_roles", *QUALITY_FIELDS)
+    handle = stdout if output == "-" else Path(output).open("w", encoding="utf-8", newline="")
+    try:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for result in results:
+            writer.writerow(flatten_result(result))
+    finally:
+        if output != "-":
+            handle.close()
+
+
+def result_passes_filters(result: dict[str, Any], args: argparse.Namespace) -> bool:
+    quality = result["quality"]
+    checks = (
+        (args.max_errors is None or quality["error_observation_count"] <= args.max_errors),
+        (args.min_edit_actions is None or quality["edit_action_count"] >= args.min_edit_actions),
+        (args.min_test_actions is None or quality["test_action_count"] >= args.min_test_actions),
+        (args.max_repeated_action_ratio is None or quality["repeated_action_ratio"] <= args.max_repeated_action_ratio),
+        (args.max_context_chars is None or quality["max_context_chars"] <= args.max_context_chars),
+        (args.max_trajectory_length is None or quality["trajectory_length"] <= args.max_trajectory_length),
+        (args.min_tool_calls is None or quality["tool_call_count"] >= args.min_tool_calls),
+        (args.max_tool_calls is None or quality["tool_call_count"] <= args.max_tool_calls),
+        (not args.require_final_patch or quality["final_patch_exists"]),
+    )
+    return all(checks)
+
+
+def build_filter_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="trajectory_metrics.py filter",
+        description="Filter trajectories by rollout-quality metrics for SFT/RL data preparation.",
+    )
+    parser.add_argument("trajectories", nargs="+", help="Path(s) to .traj.json files.", metavar="PATH")
+    parser.add_argument("--format", choices=("jsonl", "csv"), default="jsonl", help="Filtered metrics output format.")
+    parser.add_argument("--output", default="-", help="Path for filtered metrics. Defaults to stdout.")
+    parser.add_argument("--sft-output", help="Optional JSONL path for normalized SFT records from selected trajectories.")
+    parser.add_argument("--max-errors", type=int, help="Keep trajectories with at most N error observations.")
+    parser.add_argument("--min-edit-actions", type=int, help="Keep trajectories with at least N edit-like actions.")
+    parser.add_argument("--min-test-actions", type=int, help="Keep trajectories with at least N test-like actions.")
+    parser.add_argument("--max-repeated-action-ratio", type=float, help="Keep trajectories with repetition ratio <= VALUE.")
+    parser.add_argument("--max-context-chars", type=int, help="Keep trajectories whose context-size proxy is <= N chars.")
+    parser.add_argument("--max-trajectory-length", type=int, help="Keep trajectories with at most N messages.")
+    parser.add_argument("--min-tool-calls", type=int, help="Keep trajectories with at least N tool calls.")
+    parser.add_argument("--max-tool-calls", type=int, help="Keep trajectories with at most N tool calls.")
+    parser.add_argument("--require-final-patch", action="store_true", help="Keep only trajectories with a final patch.")
+    return parser
+
+
+def filter_main(argv: list[str], stdout: TextIO, stderr: TextIO) -> int:
+    args = build_filter_parser().parse_args(argv)
+    selected: list[dict[str, Any]] = []
+    sft_records: list[dict[str, Any]] = []
+    exit_code = 0
+
+    for source in args.trajectories:
+        try:
+            data = load_json(source)
+            messages = extract_messages(data)
+            counts = count_messages(messages)
+            result = make_result(source, counts, quality_metrics(messages, data if isinstance(data, dict) else None, counts))
+            if result_passes_filters(result, args):
+                selected.append(result)
+                if args.sft_output:
+                    sft_records.append(sft_record(source, data))
+        except TrajectoryError as exc:
+            print(f"error: {exc}", file=stderr)
+            exit_code = 1
+
+    if args.format == "jsonl":
+        write_jsonl(selected, args.output, stdout)
+    else:
+        write_filtered_csv(selected, args.output, stdout)
+
+    if args.sft_output:
+        write_sft_jsonl(sft_records, args.sft_output)
+
+    print(f"selected {len(selected)}/{len(args.trajectories)} trajectories", file=stderr)
+    return exit_code
+
+
+def parse_label_values(raw: str) -> set[str]:
+    return {value.strip().lower() for value in raw.split(",") if value.strip()}
+
+
+def row_label(row: dict[str, str], label_col: str, positive_values: set[str], negative_values: set[str]) -> str:
+    value = row.get(label_col, "").strip().lower()
+    if value in positive_values:
+        return "positive"
+    if value in negative_values:
+        return "negative"
+    return "unknown"
+
+
+def numeric_value(row: dict[str, str], key: str) -> float:
+    try:
+        return float(row.get(key, "") or 0)
+    except ValueError:
+        return 0.0
+
+
+def choose_positive(rows: list[dict[str, str]]) -> dict[str, str]:
+    return min(rows, key=lambda row: (numeric_value(row, "error_observation_count"), numeric_value(row, "tool_call_count"), numeric_value(row, "total")))
+
+
+def choose_negative(rows: list[dict[str, str]]) -> dict[str, str]:
+    return max(rows, key=lambda row: (numeric_value(row, "error_observation_count"), numeric_value(row, "tool_call_count"), numeric_value(row, "total")))
+
+
+def pair_item(row: dict[str, str]) -> dict[str, Any]:
+    metric_keys = ("total", "tool_call_count", "edit_action_count", "test_action_count", "error_observation_count", "repeated_action_ratio")
+    return {
+        "source": row.get("source") or row.get("source_url", ""),
+        "model": row.get("model", ""),
+        "folder": row.get("folder", ""),
+        "resolved": row.get("resolved", ""),
+        "metrics": {key: row.get(key, "") for key in metric_keys if key in row},
+    }
+
+
+def build_pair_manifest(rows: list[dict[str, str]], args: argparse.Namespace) -> list[dict[str, Any]]:
+    positive_values = parse_label_values(args.positive_values)
+    negative_values = parse_label_values(args.negative_values)
+    grouped: dict[str, dict[str, list[dict[str, str]]]] = {}
+
+    for row in rows:
+        group = row.get(args.group_col, "")
+        if not group:
+            continue
+        label = row_label(row, args.label_col, positive_values, negative_values)
+        if label == "unknown":
+            continue
+        grouped.setdefault(group, {"positive": [], "negative": []})[label].append(row)
+
+    pairs: list[dict[str, Any]] = []
+    for group, group_rows in sorted(grouped.items()):
+        if not group_rows["positive"] or not group_rows["negative"]:
+            continue
+        chosen = choose_positive(group_rows["positive"])
+        rejected = choose_negative(group_rows["negative"])
+        pairs.append(
+            {
+                args.group_col: group,
+                "chosen": pair_item(chosen),
+                "rejected": pair_item(rejected),
+                "preference": "chosen_resolved_rejected_unresolved",
+            }
+        )
+    return pairs
+
+
+def build_pair_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="trajectory_metrics.py pair-manifest",
+        description="Build resolved-vs-unresolved preference manifests from trajectory_metrics.csv.",
+    )
+    parser.add_argument("metrics_csv", help="CSV with per-trajectory metrics and a resolved/label column.")
+    parser.add_argument("--output", default="-", help="JSONL output path. Defaults to stdout.")
+    parser.add_argument("--group-col", default="instance_id", help="Column used to group comparable trajectories.")
+    parser.add_argument("--label-col", default="resolved", help="Column containing success/failure labels.")
+    parser.add_argument("--positive-values", default="true,1,yes,resolved", help="Comma-separated positive labels.")
+    parser.add_argument("--negative-values", default="false,0,no,unresolved", help="Comma-separated negative labels.")
+    return parser
+
+
+def pair_manifest_main(argv: list[str], stdout: TextIO, stderr: TextIO) -> int:
+    args = build_pair_parser().parse_args(argv)
+    try:
+        with Path(args.metrics_csv).open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+    except OSError as exc:
+        print(f"error: {args.metrics_csv}: cannot read file: {exc}", file=stderr)
+        return 1
+
+    pairs = build_pair_manifest(rows, args)
+    write_jsonl(pairs, args.output, stdout)
+    print(f"wrote {len(pairs)} preference pairs", file=stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Compute message-count metrics for mini-SWE-agent trajectory JSON files.",
+        epilog="Additional subcommands: filter for quality-based trajectory selection; pair-manifest for resolved-vs-unresolved preference data.",
     )
     parser.add_argument(
         "trajectories",
@@ -458,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
+def metrics_main(argv: list[str], stdout: TextIO, stderr: TextIO) -> int:
     args = build_parser().parse_args(argv)
     exit_code = 0
     processed: list[tuple[str, Counter[str], dict[str, Any]]] = []
@@ -494,6 +695,22 @@ def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout, stderr: Tex
             print(format_counts(counts, include_other=not args.hide_other), file=stdout)
 
     return exit_code
+
+
+def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv and argv[0] == "filter":
+            return filter_main(argv[1:], stdout, stderr)
+        if argv and argv[0] == "pair-manifest":
+            return pair_manifest_main(argv[1:], stdout, stderr)
+        return metrics_main(argv, stdout, stderr)
+    except BrokenPipeError:
+        try:
+            stdout.close()
+        except OSError:
+            pass
+        return 1
 
 
 if __name__ == "__main__":

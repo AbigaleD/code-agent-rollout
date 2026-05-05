@@ -7,7 +7,7 @@ The project started with role-count metrics, but now also extracts trajectory-qu
 ## Submission Contents
 
 - **Task #1:** `trajectory_metrics.py`, with tests in `tests/test_trajectory_metrics.py` and real sample trajectories in `data/samples/`.
-- **Task #2:** full-processing script in `scripts/process_top_five.py`, generated results in `data/task2/`, and report in `docs/task2_report.md`.
+- **Task #2:** full-processing script in `scripts/process_top_five.py`, generated metrics and preference manifest in `data/task2/`, and report in `docs/task2_report.md`.
 - **Task #3:** paper summary in `docs/task3_summary.md`.
 
 ## Repository Layout
@@ -101,6 +101,33 @@ Each output line contains one trajectory:
 
 The exporter preserves tool-use supervision by normalizing chat-style `tool_calls` and Responses API-style `function_call` entries into bash command records. Non-training roles such as `exit` are omitted from the SFT messages.
 
+## Trajectory Filtering
+
+Use the `filter` subcommand to select higher-quality rollout trajectories before exporting SFT/RL data:
+
+```bash
+python trajectory_metrics.py filter data/samples/*.traj.json \
+  --require-final-patch \
+  --min-edit-actions 1 \
+  --max-errors 8 \
+  --max-repeated-action-ratio 0.2 \
+  --sft-output data/filtered_sft.jsonl \
+  --output data/filtered_metrics.jsonl
+```
+
+The filter can constrain error observations, edit/test actions, repeated commands, context-size proxy, trajectory length, tool-call count, and final patch presence. This turns the parser into a data-selection pass for SFT or process-supervision pipelines.
+
+## Preference Pair Manifest
+
+Use `pair-manifest` to convert a metrics CSV with success labels into resolved-vs-unresolved preference pairs:
+
+```bash
+python trajectory_metrics.py pair-manifest data/task2/trajectory_metrics.csv \
+  --output data/task2/preference_pairs.jsonl
+```
+
+Each JSONL record groups trajectories by `instance_id`, chooses a lower-error resolved trajectory as `chosen`, and pairs it with a higher-error unresolved trajectory as `rejected`. The manifest stores source URLs and metrics, making it a compact starting point for preference data or process reward experiments.
+
 ## Task #2 Processing
 
 The full top-five mini-SWE-agent v2 processing can be reproduced with:
@@ -114,6 +141,7 @@ This streams all trajectories from SWE-bench's public S3 bucket, applies the sam
 ```text
 data/task2/trajectory_metrics.csv
 data/task2/model_summary.csv
+data/task2/preference_pairs.jsonl
 ```
 
 `trajectory_metrics.csv` contains both role counts and the quality metrics listed above. `model_summary.csv` adds aggregate rollout diagnostics and resolved/unresolved comparisons, including mean tool calls, edit actions, test actions, error observations, repeated-action ratio, final patch rate, and separate averages for resolved versus unresolved trajectories. Use `--limit N` for a small smoke test and `--workers N` to control concurrent trajectory downloads.
@@ -161,4 +189,14 @@ python trajectory_metrics.py data/samples/*.traj.json
 
 ```bash
 python -m unittest discover -s tests
+```
+
+## Optional Install
+
+The repository can also be installed as a small local CLI:
+
+```bash
+python -m pip install -e .
+swe-traj --format csv data/samples/*.traj.json
+swe-traj filter data/samples/*.traj.json --require-final-patch
 ```

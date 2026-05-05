@@ -33,7 +33,7 @@ final_patch_exists
 
 These metrics are intentionally simple but training-oriented. `error_observation_count` and `repeated_action_ratio` are useful filters for noisy or looping rollouts. `edit_action_count`, `test_action_count`, and `final_patch_exists` identify traces that contain the core code-agent behavior expected in SWE-bench tasks. `max_context_chars` is a tokenizer-free proxy for context growth and can be used to flag unusually expensive samples before model-specific tokenization.
 
-`model_summary.csv` also supports resolved/unresolved comparisons for the new metrics, such as average tool calls, test actions, and error observations in successful versus failed trajectories. This makes the output more directly usable for diagnosing rollout quality and selecting candidate trajectories for SFT, process reward modeling, or RL data analysis.
+`model_summary.csv` also supports resolved/unresolved comparisons for the new metrics, such as average tool calls, test actions, and error observations in successful versus failed trajectories. This makes the output more directly usable for diagnosing rollout quality and selecting candidate trajectories for SFT, process reward modeling, or RL data analysis. The generated `data/task2/preference_pairs.jsonl` file contains 123 resolved-vs-unresolved pairs grouped by SWE-bench instance, which can serve as a compact manifest for preference-data experiments.
 
 | Model | Mean tool calls | Mean edits | Mean tests | Mean errors | Final patch rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
